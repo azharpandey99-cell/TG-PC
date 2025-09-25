@@ -1,0 +1,83 @@
+name: Provision-HighEnd-Windows-GPU
+
+on:
+  workflow_dispatch:
+
+jobs:
+  create-windows-gpu:
+    runs-on: ubuntu-latest
+    env:
+      INSTANCE_NAME: win-gpu-${{ github.run_id }}
+      MACHINE_TYPE: a2-highgpu-1g        # Single A100 GPU
+      ACCELERATOR: type=nvidia-a100,count=1
+      BOOT_DISK_SIZE_GB: 500             # 500GB SSD (adjustable)
+      BOOT_DISK_TYPE: pd-ssd
+      IMAGE_FAMILY: windows-2022
+      IMAGE_PROJECT: windows-cloud
+      ZONE: ${{ secrets.GCP_ZONE }}
+      PROJECT: ${{ secrets.GCP_PROJECT }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install gcloud CLI
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y apt-transport-https ca-certificates gnupg curl
+          echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] http://packages.cloud.google.com/apt cloud-sdk main" \
+            | sudo tee -a /etc/apt/sources.list.d/google-cloud-sdk.list
+          curl https://packages.cloud.google.com/apt/doc/apt-key.gpg \
+            | sudo apt-key --keyring /usr/share/keyrings/cloud.google.gpg add -
+          sudo apt-get update -y && sudo apt-get install -y google-cloud-sdk
+
+      - name: Authenticate to GCP
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: |
+          echo "$GCP_SA_KEY" > gcp-key.json
+          gcloud auth activate-service-account --key-file="gcp-key.json"
+          gcloud config set project "${{ env.PROJECT }}"
+          gcloud config set compute/zone "${{ env.ZONE }}"
+
+      - name: Create Windows GPU VM
+        run: |
+          gcloud compute instances create "${{ env.INSTANCE_NAME }}" \
+            --machine-type="${{ env.MACHINE_TYPE }}" \
+            --accelerator="${{ env.ACCELERATOR }}" \
+            --boot-disk-size="${{ env.BOOT_DISK_SIZE_GB }}"GB \
+            --boot-disk-type="${{ env.BOOT_DISK_TYPE }}" \
+            --image-family="${{ env.IMAGE_FAMILY }}" \
+            --image-project="${{ env.IMAGE_PROJECT }}" \
+            --maintenance-policy=TERMINATE \
+            --scopes=https://www.googleapis.com/auth/cloud-platform
+
+      - name: Wait for VM to be RUNNING
+        run: |
+          for i in {1..30}; do
+            STATUS=$(gcloud compute instances describe "${{ env.INSTANCE_NAME }}" --zone "${{ env.ZONE }}" --format='get(status)')
+            echo "Instance status: $STATUS"
+            if [ "$STATUS" = "RUNNING" ]; then break; fi
+            sleep 10
+          done
+
+      - name: Set Windows RDP user
+        run: |
+          USERNAME="rdpuser"
+          PASSWORD=$(cat /dev/urandom | tr -dc 'A-Za-z0-9!@#$%_-+' | head -c 20)
+          gcloud compute reset-windows-password "${{ env.INSTANCE_NAME }}" --zone "${{ env.ZONE }}" --user "$USERNAME" --password "$PASSWORD" --format='get(password)'
+          echo "RDP_USER=$USERNAME" >> $GITHUB_ENV
+          echo "RDP_PASS=$PASSWORD" >> $GITHUB_ENV
+
+      - name: Get External IP
+        run: |
+          EXTERNAL_IP=$(gcloud compute instances describe "${{ env.INSTANCE_NAME }}" --zone "${{ env.ZONE }}" --format='get(networkInterfaces[0].accessConfigs[0].natIP)')
+          echo "EXTERNAL_IP=$EXTERNAL_IP" >> $GITHUB_ENV
+
+      - name: Output RDP details
+        run: |
+          echo "================== RDP DETAILS =================="
+          echo "IP: $EXTERNAL_IP"
+          echo "Username: $RDP_USER"
+          echo "Password: $RDP_PASS"
+          echo "================================================="
